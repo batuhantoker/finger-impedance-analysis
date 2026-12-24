@@ -1,6 +1,7 @@
 """Evaluate image-feature classifiers from fixed-size NPZ arrays."""
 
 import argparse
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -19,6 +20,9 @@ from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier
+
+from finger_impedance._io import atomic_output_path
+from finger_impedance._validation import validate_schema_version, validate_unique_paths
 
 SCHEMA_VERSION = 2
 LABEL_KEY = "movement_id"
@@ -56,9 +60,7 @@ def _load_image_file(
         missing = [key for key in REQUIRED_KEYS if key not in data]
         if missing:
             raise ValueError(f"{path}: missing required keys: {', '.join(missing)}")
-        version = np.asarray(data["schema_version"])
-        if version.size != 1 or int(version.item()) != SCHEMA_VERSION:
-            raise ValueError(f"{path}: 'schema_version' must be {SCHEMA_VERSION}")
+        validate_schema_version(data["schema_version"], path)
         label_space = np.asarray(data["label_space"])
         extraction_signature = np.asarray(data["image_feature_signature"])
         if label_space.size != 1 or label_space.dtype.kind not in "US":
@@ -117,6 +119,7 @@ def load_feature_files(
     input_paths = [Path(path) for path in paths]
     if not input_paths:
         raise ValueError("at least one NPZ file is required")
+    validate_unique_paths(input_paths)
 
     feature_sets = []
     label_sets = []
@@ -192,10 +195,10 @@ def evaluate_models(
     n_splits: int = 10,
     random_state: int = 42,
 ) -> dict[str, np.ndarray]:
-    """Return fold-wise accuracy scores for deterministic image classifiers."""
+    """Return fold-wise accuracies, warning and omitting inapplicable models."""
     features = np.asarray(features, dtype=float)
     labels = np.asarray(labels)
-    if features.ndim != 2 or features.shape[0] == 0:
+    if features.ndim != 2 or 0 in features.shape:
         raise ValueError("features must be a non-empty 2D array")
     if labels.ndim != 1 or labels.size != features.shape[0]:
         raise ValueError("labels must be a 1D array with one value per sample")
@@ -207,6 +210,27 @@ def evaluate_models(
         splits = list(cross_validator.split(features, labels))
     else:
         splits = list(cross_validator.split(features, labels, cv_groups))
+    inapplicable = {}
+    for fold, (train_indices, test_indices) in enumerate(splits, start=1):
+        training = features[train_indices]
+        training_labels = labels[train_indices]
+        classes, class_counts = np.unique(training_labels, return_counts=True)
+        if classes.size < 2 or test_indices.size == 0:
+            raise ValueError(
+                f"fold {fold} requires at least two training classes and a non-empty test set"
+            )
+        if training.shape[0] <= classes.size:
+            inapplicable["LinDisc"] = f"fold {fold} needs more training samples than classes"
+        elif not any(
+            np.any(np.ptp(training[training_labels == label], axis=0)) for label in classes
+        ):
+            inapplicable["LinDisc"] = f"fold {fold} has no within-class training variation"
+        if not np.any(np.ptp(training, axis=0)):
+            inapplicable["GaussianNB"] = f"fold {fold} has zero training variance"
+            if np.all(class_counts == class_counts[0]):
+                inapplicable["ABC"] = (
+                    f"fold {fold} has constant features and equally frequent classes"
+                )
     minimum_training_samples = min(len(train_indices) for train_indices, _ in splits)
     estimators = (
         (
@@ -232,6 +256,9 @@ def evaluate_models(
 
     scores = {}
     for name, estimator in estimators:
+        if name in inapplicable:
+            warnings.warn(f"Skipping {name}: {inapplicable[name]}", UserWarning, stacklevel=2)
+            continue
         pipeline = Pipeline(
             [
                 ("scaler", StandardScaler()),
@@ -255,24 +282,21 @@ def _save_score_plot(
     *,
     overwrite: bool = False,
 ) -> None:
-    import matplotlib
-
     if not output_path.suffix:
         raise ValueError("plot output path must include a file extension")
-    if output_path.exists() and not overwrite:
-        raise FileExistsError(f"output already exists: {output_path}")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     figure, axis = plt.subplots(figsize=(12, 6))
-    axis.boxplot(list(scores.values()))
-    axis.set_xticks(range(1, len(scores) + 1), list(scores))
-    axis.set_title("Image Feature Classifier Comparison")
-    axis.set_ylabel("Accuracy (0-1)")
-    figure.tight_layout()
-    figure.savefig(output_path, dpi=150)
-    plt.close(figure)
+    try:
+        axis.boxplot(list(scores.values()))
+        axis.set_xticks(range(1, len(scores) + 1), list(scores))
+        axis.set_title("Image Feature Classifier Comparison")
+        axis.set_ylabel("Accuracy (0-1)")
+        figure.tight_layout()
+        with atomic_output_path(output_path, overwrite=overwrite) as temporary:
+            figure.savefig(temporary, dpi=150)
+    finally:
+        plt.close(figure)
 
 
 def _build_parser() -> argparse.ArgumentParser:

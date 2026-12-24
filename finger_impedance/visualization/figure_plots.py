@@ -10,10 +10,12 @@ import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
-SCHEMA_VERSION = 2
+from finger_impedance._io import atomic_output_path
+from finger_impedance._validation import validate_proxy_metrics, validate_schema_version
+
 SCHEMA_VERSION_KEY = "schema_version"
 LABEL_KEYS = ("movement_id", "labels")
-REQUIRED_KEYS = ("co_contraction_index", "stiffness_proxy")
+REQUIRED_KEYS = ("co_contraction_index", "stiffness_proxy", "label_space")
 
 
 @dataclass(frozen=True)
@@ -24,15 +26,10 @@ class PlotData:
     label_key: str
     co_contraction_index: np.ndarray
     stiffness_proxy: np.ndarray
+    label_space: str
     force: np.ndarray | None = None
     force_names: tuple[str, ...] | None = None
     force_units: tuple[str, ...] | None = None
-
-
-def _validate_schema_version(value: np.ndarray, path: Path) -> None:
-    version = np.asarray(value)
-    if version.size != 1 or str(version.item()).lower().removeprefix("v") not in {"2", "2.0"}:
-        raise ValueError(f"{path}: {SCHEMA_VERSION_KEY!r} must be {SCHEMA_VERSION}")
 
 
 def _validate_labels(value: np.ndarray, key: str, path: Path) -> np.ndarray:
@@ -89,7 +86,7 @@ def load_plot_data(path: str | Path) -> PlotData:
     with np.load(input_path, allow_pickle=False) as archive:
         if SCHEMA_VERSION_KEY not in archive:
             raise ValueError(f"{input_path}: missing required key {SCHEMA_VERSION_KEY!r}")
-        _validate_schema_version(archive[SCHEMA_VERSION_KEY], input_path)
+        validate_schema_version(archive[SCHEMA_VERSION_KEY], input_path)
 
         label_key = next((key for key in LABEL_KEYS if key in archive), None)
         if label_key is None:
@@ -99,6 +96,13 @@ def load_plot_data(path: str | Path) -> PlotData:
         missing = [key for key in REQUIRED_KEYS if key not in archive]
         if missing:
             raise ValueError(f"{input_path}: missing required keys: {', '.join(missing)}")
+
+        label_space = np.asarray(archive["label_space"])
+        if label_space.size != 1 or label_space.dtype.kind not in "US":
+            raise ValueError(f"{input_path}: 'label_space' must be a non-empty string scalar")
+        namespace = str(label_space.astype(str).item())
+        if not namespace.strip():
+            raise ValueError(f"{input_path}: 'label_space' must be a non-empty string scalar")
 
         labels = _validate_labels(archive[label_key], label_key, input_path)
         sample_count = labels.size
@@ -114,6 +118,7 @@ def load_plot_data(path: str | Path) -> PlotData:
             sample_count,
             input_path,
         )
+        validate_proxy_metrics(co_contraction, stiffness, input_path)
         force = (
             _validate_force(archive["force"], sample_count, input_path)
             if "force" in archive
@@ -137,7 +142,9 @@ def load_plot_data(path: str | Path) -> PlotData:
                 archive["force_units"], "force_units", channel_count, input_path
             )
 
-    return PlotData(labels, label_key, co_contraction, stiffness, force, force_names, force_units)
+    return PlotData(
+        labels, label_key, co_contraction, stiffness, namespace, force, force_names, force_units
+    )
 
 
 def _plot_labels(axis: Axes, samples: np.ndarray, data: PlotData) -> None:
@@ -148,7 +155,8 @@ def _plot_labels(axis: Axes, samples: np.ndarray, data: PlotData) -> None:
         axis.set_yticks(np.arange(names.size), names)
     else:
         axis.step(samples, labels, where="post")
-    axis.set_ylabel("Movement ID" if data.label_key == "movement_id" else "Label")
+    label = "Movement ID" if data.label_key == "movement_id" else "Label"
+    axis.set_ylabel(f"{label}\n({data.label_space})")
 
 
 def plot_activation_metrics(
@@ -156,7 +164,7 @@ def plot_activation_metrics(
     *,
     title: str | None = None,
 ) -> tuple[Figure, np.ndarray]:
-    """Create aligned plots for labels, co-contraction, proxy, and force."""
+    """Create aligned plots; the caller owns the returned figure."""
     include_force = data.force is not None
     panel_count = 4 if include_force else 3
     samples = np.arange(data.labels.size)
@@ -170,38 +178,42 @@ def plot_activation_metrics(
             constrained_layout=True,
         )
 
-    axes = np.asarray(axes)
-    _plot_labels(axes[0], samples, data)
-    axes[1].plot(samples, data.co_contraction_index, color="tab:blue")
-    axes[1].set_ylabel("Co-contraction index")
-    axes[2].plot(samples, data.stiffness_proxy, color="tab:orange")
-    axes[2].set_ylabel("Stiffness proxy\n(dimensionless)")
+    try:
+        axes = np.asarray(axes)
+        _plot_labels(axes[0], samples, data)
+        axes[1].plot(samples, data.co_contraction_index, color="tab:blue")
+        axes[1].set_ylabel("Co-contraction index")
+        axes[2].plot(samples, data.stiffness_proxy, color="tab:orange")
+        axes[2].set_ylabel("Stiffness proxy\n(dimensionless)")
 
-    if data.force is not None:
-        if data.force_names is None or data.force_units is None:
-            raise ValueError("force names and units are required when force data is present")
-        if data.force.ndim == 1:
-            axes[3].plot(
-                samples,
-                data.force,
-                color="tab:green",
-                label=data.force_names[0],
-            )
-            force_label = data.force_names[0]
-        else:
-            for channel, values in enumerate(data.force.T, start=1):
-                unit = data.force_units[channel - 1]
-                name = data.force_names[channel - 1]
-                axes[3].plot(samples, values, label=f"{name} [{unit}]")
-            if data.force.shape[1] > 1:
-                axes[3].legend(loc="best")
-            force_label = "Force"
-        unit_label = data.force_units[0] if len(set(data.force_units)) == 1 else "source units"
-        axes[3].set_ylabel(f"{force_label} [{unit_label}]")
+        if data.force is not None:
+            if data.force_names is None or data.force_units is None:
+                raise ValueError("force names and units are required when force data is present")
+            if data.force.ndim == 1:
+                axes[3].plot(
+                    samples,
+                    data.force,
+                    color="tab:green",
+                    label=data.force_names[0],
+                )
+                force_label = data.force_names[0]
+            else:
+                for channel, values in enumerate(data.force.T, start=1):
+                    unit = data.force_units[channel - 1]
+                    name = data.force_names[channel - 1]
+                    axes[3].plot(samples, values, label=f"{name} [{unit}]")
+                if data.force.shape[1] > 1:
+                    axes[3].legend(loc="best")
+                force_label = "Force"
+            unit_label = data.force_units[0] if len(set(data.force_units)) == 1 else "source units"
+            axes[3].set_ylabel(f"{force_label} [{unit_label}]")
 
-    axes[-1].set_xlabel("Epoch")
-    if title:
-        figure.suptitle(title)
+        axes[-1].set_xlabel("Epoch")
+        if title:
+            figure.suptitle(title)
+    except BaseException:
+        plt.close(figure)
+        raise
     return figure, axes
 
 
@@ -211,14 +223,15 @@ def save_figure(
     *,
     overwrite: bool = False,
 ) -> Path:
-    """Save a figure to an explicit path, refusing accidental replacement."""
-    path = Path(output_path)
-    if not path.suffix:
-        raise ValueError("output path must include a file extension")
-    if path.exists() and not overwrite:
-        raise FileExistsError(f"output already exists: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(path)
+    """Atomically save a figure and close it, including on failure."""
+    try:
+        path = Path(output_path)
+        if not path.suffix:
+            raise ValueError("output path must include a file extension")
+        with atomic_output_path(path, overwrite=overwrite) as temporary:
+            figure.savefig(temporary)
+    finally:
+        plt.close(figure)
     return path
 
 
@@ -241,12 +254,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the schema-v2 plotting command."""
     args = parse_args(argv)
+    if not args.output.suffix:
+        raise ValueError("output path must include a file extension")
+    if args.output.exists() and not args.overwrite:
+        raise FileExistsError(f"output already exists: {args.output}")
     data = load_plot_data(args.input)
     figure, _ = plot_activation_metrics(data, title=args.title)
-    try:
-        save_figure(figure, args.output, overwrite=args.overwrite)
-    finally:
-        plt.close(figure)
+    save_figure(figure, args.output, overwrite=args.overwrite)
     return 0
 
 

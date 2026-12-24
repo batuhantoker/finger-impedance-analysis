@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
+from finger_impedance._io import atomic_output_path
+from finger_impedance._validation import validate_schema_version
 from finger_impedance.core import estimate_stiffness
 
 SCHEMA_VERSION = 2
@@ -59,6 +61,8 @@ def load_force_displacement_file(path: str | Path) -> dict[str, np.ndarray | int
         if missing:
             raise ValueError(f"{input_path}: missing required keys: {', '.join(missing)}")
         try:
+            if "schema_version" in archive:
+                validate_schema_version(archive["schema_version"], input_path)
             displacement = _load_signal(archive["displacement"], "displacement", input_path)
             force = _load_signal(archive["force"], "force", input_path)
             epoch = _load_epoch(archive["epoch"], input_path)
@@ -92,6 +96,11 @@ def estimate_stiffness_from_npz(
     min_displacement_range: float = 0.0,
 ) -> np.ndarray:
     """Estimate true quasi-static stiffness and save a safe schema-v2 NPZ result."""
+    path = Path(output_path)
+    if path.suffix != ".npz":
+        raise ValueError("output path must end in .npz")
+    if path.exists() and not overwrite:
+        raise FileExistsError(f"output already exists: {path}")
     inputs = load_force_displacement_file(input_path)
     displacement = inputs["displacement"]
     force = inputs["force"]
@@ -112,22 +121,17 @@ def estimate_stiffness_from_npz(
 
     force_unit = str(inputs["force_unit"])
     displacement_unit = str(inputs["displacement_unit"])
-    path = Path(output_path)
-    if path.suffix != ".npz":
-        raise ValueError("output path must end in .npz")
-    if path.exists() and not overwrite:
-        raise FileExistsError(f"output already exists: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        path,
-        schema_version=np.asarray(SCHEMA_VERSION, dtype=np.int64),
-        stiffness=stiffness,
-        epoch=np.asarray(epoch, dtype=np.int64),
-        force_unit=np.asarray(force_unit),
-        displacement_unit=np.asarray(displacement_unit),
-        stiffness_unit=np.asarray(f"{force_unit}/{displacement_unit}"),
-        min_displacement_range=np.asarray(min_displacement_range, dtype=np.float64),
-    )
+    with atomic_output_path(path, overwrite=overwrite) as temporary:
+        np.savez_compressed(
+            temporary,
+            schema_version=np.asarray(SCHEMA_VERSION, dtype=np.int64),
+            stiffness=stiffness,
+            epoch=np.asarray(epoch, dtype=np.int64),
+            force_unit=np.asarray(force_unit),
+            displacement_unit=np.asarray(displacement_unit),
+            stiffness_unit=np.asarray(f"{force_unit}/{displacement_unit}"),
+            min_displacement_range=np.asarray(min_displacement_range, dtype=np.float64),
+        )
     return stiffness
 
 
