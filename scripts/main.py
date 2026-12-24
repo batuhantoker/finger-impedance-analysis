@@ -7,6 +7,7 @@ from typing import Sequence
 
 import numpy as np
 
+from finger_impedance._io import atomic_output_path
 from finger_impedance.core.functions import (
     class_map,
     co_contraction_index,
@@ -132,6 +133,8 @@ def process_subject(
         **{name: values[valid_epochs] for name, values in flexor_features.items()},
         **{name: values[valid_epochs] for name, values in extensor_features.items()},
         "movement_id": epoch_labels[valid_epochs],
+        "epoch_start_sample": np.flatnonzero(valid_epochs) * epoch,
+        "source_sample_count": np.int64(len(labels)),
         "force": epoch_force[valid_epochs],
         "co_contraction_index": co_contraction_index(normalized_flexor, normalized_extensor),
         "stiffness_proxy": stiffness_proxy(normalized_flexor, normalized_extensor),
@@ -156,7 +159,8 @@ def process_subject(
         "force_units": np.full(force.shape[1], force_unit),
     }
 
-    np.savez_compressed(output_path, **output)
+    with atomic_output_path(output_path, overwrite=overwrite) as temporary:
+        np.savez_compressed(temporary, **output)
     return output_path
 
 

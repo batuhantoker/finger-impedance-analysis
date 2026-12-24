@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 
+from finger_impedance._io import atomic_output_path
 from finger_impedance.core.functions import (
     co_contraction_index,
     feature_extraction,
@@ -204,9 +205,11 @@ def process_session(
     force_chunks: list[np.ndarray] = []
     source_records: list[str] = []
     group_chunks: list[np.ndarray] = []
+    epoch_start_chunks: list[np.ndarray] = []
     extensor_chunks: list[np.ndarray] = []
     flexor_chunks: list[np.ndarray] = []
     expected_signal_names: tuple[str, ...] | None = None
+    expected_emg_units: tuple[str, ...] | None = None
     expected_force_channels: int | None = None
     expected_force_names: tuple[str, ...] | None = None
     expected_force_units: tuple[str, ...] | None = None
@@ -216,7 +219,17 @@ def process_session(
     expected_force_epoch: int | None = None
 
     for group_id, (finger, _sample, emg_path, force_path) in enumerate(pairs):
-        emg, emg_fs, signal_names, _ = _read_record(emg_path, require_signal_names=True)
+        emg, emg_fs, signal_names, emg_units = _read_record(emg_path, require_signal_names=True)
+        if len(emg_units) != emg.shape[1] or any(not unit for unit in emg_units):
+            raise ValueError(f"'{emg_path.name}': EMG units are missing for one or more channels")
+        if any(unit not in {"V", "mV", "uV"} for unit in emg_units):
+            raise ValueError(f"'{emg_path.name}': unsupported EMG units: {emg_units}")
+        if len(set(emg_units)) != 1:
+            raise ValueError(f"'{emg_path.name}': EMG units differ across channels")
+        if expected_emg_units is None:
+            expected_emg_units = emg_units
+        elif emg_units != expected_emg_units:
+            raise ValueError(f"'{emg_path.name}': EMG units differ across records")
         force, force_fs, force_names, force_units = _read_record(
             force_path, require_signal_names=False
         )
@@ -304,6 +317,7 @@ def process_session(
         label_chunks.append(np.full(segment_count, finger, dtype=np.int8))
         source_records.extend([emg_path.name] * segment_count)
         group_chunks.append(np.full(segment_count, group_id, dtype=np.int32))
+        epoch_start_chunks.append(np.arange(segment_count, dtype=np.int64) * emg_epoch)
         extensor_chunks.append(np.mean(rms[:segment_count, extensor_channels], axis=1))
         flexor_chunks.append(np.mean(rms[:segment_count, flexor_channels], axis=1))
 
@@ -350,32 +364,35 @@ def process_session(
         or expected_force_epoch is None
     ):
         raise RuntimeError(f"{session_directory.name}: no sampling metadata was collected")
-    np.savez_compressed(
-        output_path,
-        schema_version=np.asarray(2, dtype=np.int64),
-        label_space=np.asarray("hyser_1dof_finger_v1"),
-        subject_id=np.asarray(subject_id, dtype=np.int16),
-        session_id=np.asarray(session_id, dtype=np.int16),
-        window_duration_seconds=np.asarray(expected_emg_epoch / expected_emg_fs),
-        emg_sampling_frequency=np.asarray(expected_emg_fs, dtype=np.float64),
-        force_sampling_frequency=np.asarray(expected_force_fs, dtype=np.float64),
-        emg_epoch_samples=np.asarray(expected_emg_epoch, dtype=np.int64),
-        force_epoch_samples=np.asarray(expected_force_epoch, dtype=np.int64),
-        features=features,
-        feature_names=feature_names,
-        labels=labels,
-        force=mean_force,
-        force_names=np.asarray(expected_force_names or ()),
-        force_units=np.asarray(expected_force_units or ()),
-        source_record=np.asarray(source_records),
-        group_ids=group_ids,
-        extensor_activation=normalized_extensor,
-        flexor_activation=normalized_flexor,
-        co_contraction_index=co_contraction,
-        stiffness_proxy=proxy,
-        extensor_activation_reference=np.asarray(extensor_reference, dtype=np.float64),
-        flexor_activation_reference=np.asarray(flexor_reference, dtype=np.float64),
-    )
+    with atomic_output_path(output_path, overwrite=overwrite) as temporary:
+        np.savez_compressed(
+            temporary,
+            schema_version=np.asarray(2, dtype=np.int64),
+            label_space=np.asarray("hyser_1dof_finger_v1"),
+            subject_id=np.asarray(subject_id, dtype=np.int16),
+            session_id=np.asarray(session_id, dtype=np.int16),
+            window_duration_seconds=np.asarray(expected_emg_epoch / expected_emg_fs),
+            emg_sampling_frequency=np.asarray(expected_emg_fs, dtype=np.float64),
+            force_sampling_frequency=np.asarray(expected_force_fs, dtype=np.float64),
+            emg_epoch_samples=np.asarray(expected_emg_epoch, dtype=np.int64),
+            force_epoch_samples=np.asarray(expected_force_epoch, dtype=np.int64),
+            emg_units=np.asarray(expected_emg_units),
+            features=features,
+            feature_names=feature_names,
+            labels=labels,
+            force=mean_force,
+            force_names=np.asarray(expected_force_names or ()),
+            force_units=np.asarray(expected_force_units or ()),
+            source_record=np.asarray(source_records),
+            group_ids=group_ids,
+            epoch_start_sample=np.concatenate(epoch_start_chunks),
+            extensor_activation=normalized_extensor,
+            flexor_activation=normalized_flexor,
+            co_contraction_index=co_contraction,
+            stiffness_proxy=proxy,
+            extensor_activation_reference=np.asarray(extensor_reference, dtype=np.float64),
+            flexor_activation_reference=np.asarray(flexor_reference, dtype=np.float64),
+        )
     return output_path
 
 
@@ -385,23 +402,36 @@ def process_dataset(
     window_duration: float = DEFAULT_WINDOW_DURATION,
     *,
     overwrite: bool = False,
+    subjects: Sequence[int] | None = None,
+    sessions: Sequence[int] | None = None,
 ) -> list[Path]:
-    """Process all discovered Hyser 1-DoF subject/session directories."""
+    """Process selected Hyser 1-DoF subject/session directories."""
     if not np.isfinite(window_duration) or window_duration <= 0:
         raise ValueError("window duration must be a positive finite number")
 
     one_dof_directory = _resolve_1dof_directory(dataset_root)
-    sessions = _discover_sessions(one_dof_directory)
+    selected_sessions = []
+    for directory in _discover_sessions(one_dof_directory):
+        match = SESSION_PATTERN.fullmatch(directory.name)
+        if subjects is not None and int(match.group("subject")) not in subjects:
+            continue
+        if sessions is not None and int(match.group("session")) not in sessions:
+            continue
+        selected_sessions.append(directory)
+    if not selected_sessions:
+        raise FileNotFoundError(
+            "No Hyser subject/session directories match the requested selection"
+        )
     output_directory = output_directory.expanduser()
     output_directory.mkdir(parents=True, exist_ok=True)
     if not overwrite:
-        existing = [output_directory / f"{session.name}.npz" for session in sessions]
+        existing = [output_directory / f"{session.name}.npz" for session in selected_sessions]
         existing = [path for path in existing if path.exists()]
         if existing:
             raise FileExistsError("Output file(s) already exist: " + ", ".join(map(str, existing)))
 
     output_paths = []
-    for session_directory in sessions:
+    for session_directory in selected_sessions:
         print(f"Processing {session_directory.name}...")
         output_paths.append(
             process_session(
@@ -438,6 +468,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Non-overlapping EMG and force window duration",
     )
     parser.add_argument("--overwrite", action="store_true", help="replace existing NPZ outputs")
+    parser.add_argument(
+        "--subject",
+        action="append",
+        type=int,
+        choices=range(1, 21),
+        metavar="N",
+        help="Process subject N; may be repeated (default: all discovered subjects)",
+    )
+    parser.add_argument(
+        "--session",
+        action="append",
+        type=int,
+        choices=range(1, 3),
+        metavar="N",
+        help="Process session N; may be repeated (default: all discovered sessions)",
+    )
     return parser
 
 
@@ -450,6 +496,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.output_dir,
             args.window_duration,
             overwrite=args.overwrite,
+            subjects=args.subject,
+            sessions=args.session,
         )
     except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
         parser.error(str(exc))
