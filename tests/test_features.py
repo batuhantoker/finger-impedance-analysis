@@ -1,6 +1,7 @@
 """Tests for EMG feature extraction and related epoch utilities."""
 
 import numpy as np
+import pytest
 
 from finger_impedance.core.functions import (
     class_map,
@@ -17,18 +18,43 @@ EPOCH = 256
 N_CHANNELS = 16
 N_EPOCHS = 5
 N_SAMPLES = EPOCH * N_EPOCHS
-rng = np.random.default_rng(0)
 
 
 def _emg(n_samples: int = N_SAMPLES, n_ch: int = N_CHANNELS) -> np.ndarray:
-    return rng.standard_normal((n_samples, n_ch)).astype(np.float64)
+    return np.random.default_rng(0).standard_normal((n_samples, n_ch))
 
 
 def _force(n_samples: int = N_SAMPLES, n_ch: int = 2) -> np.ndarray:
-    return np.abs(rng.standard_normal((n_samples, n_ch)))
+    return np.abs(np.random.default_rng(1).standard_normal((n_samples, n_ch)))
 
 
 class TestFeatureExtraction:
+    def test_all_features_for_hand_calculated_epoch(self):
+        data = np.array([[1, 7], [-1, 3], [3, 11], [-3, -1]])
+        # Detrended one-sided PSDs at 0, 2, 4 Hz are [0, .5, 2] and [0, 2, 8].
+        expected = [
+            [np.sqrt(5), np.sqrt(45)],
+            [2, 5.5],
+            [8, 22],
+            [5, 20],
+            [12, 24],
+            [3.6, 3.6],
+            [4, 4],
+            [5 / 6, 10 / 3],
+            [5, 20],
+            [18, 72],
+        ]
+
+        for actual, values in zip(feature_extraction(data, 4, 8), expected, strict=True):
+            np.testing.assert_allclose(actual, [values], rtol=1e-12)
+
+    def test_all_features_for_bin_centered_sinusoid(self):
+        data = 3 * np.sin(2 * np.pi * 8 * np.arange(16) / 32)
+        expected = [3 / np.sqrt(2), 1.5, 24, 4.5, 45, 8, 8, 0.25, 4.5, 36]
+
+        for actual, value in zip(feature_extraction(data[:, None], 16, 32), expected, strict=True):
+            np.testing.assert_allclose(actual, [[value]], rtol=1e-12)
+
     def test_returns_ten_arrays(self):
         out = feature_extraction(_emg(), EPOCH, FS)
         assert len(out) == 10
@@ -121,7 +147,7 @@ class TestForceMean:
 
 class TestRollingRms:
     def test_output_shorter_than_input(self):
-        x = rng.standard_normal(1000)
+        x = np.random.default_rng(2).standard_normal(1000)
         y = rolling_rms(x, window_size=150)
         assert len(y) == len(x) - 150 + 1
 
@@ -154,6 +180,39 @@ class TestRunningMean:
         x = np.ones(100) * 4.0
         out = running_mean(x, 10)
         np.testing.assert_allclose(out, 4.0)
+
+
+@pytest.mark.parametrize("function", [running_mean, rolling_rms])
+@pytest.mark.parametrize("shape", [(), (8, 1), (1, 8), (8, 2), (2, 2, 2)])
+def test_local_window_functions_reject_non_1d(function, shape):
+    with pytest.raises(ValueError, match="one-dimensional"):
+        function(np.ones(shape), 2)
+
+
+@pytest.mark.parametrize("function, transient", [(running_mean, 1e16), (rolling_rms, 1e8)])
+def test_local_windows_recover_after_large_transient(function, transient):
+    data = np.ones(20)
+    data[0] = transient
+
+    result = function(data, 4)
+
+    np.testing.assert_allclose(result[1:], 1.0, rtol=1e-15)
+    assert result[0] == pytest.approx(transient / (4 if function is running_mean else 2))
+
+
+@pytest.mark.parametrize("window", [1, 2, 5])
+@pytest.mark.parametrize("function", [running_mean, rolling_rms])
+def test_local_windows_match_independent_window_calculation(function, window):
+    data = np.array([-30_000, 2, -3, 4, 30_000], dtype=np.int16)
+    expected = []
+    for start in range(len(data) - window + 1):
+        values = [float(value) for value in data[start : start + window]]
+        if function is running_mean:
+            expected.append(sum(values) / window)
+        else:
+            expected.append(np.sqrt(sum(value * value for value in values) / window))
+
+    np.testing.assert_allclose(function(data, window), expected, rtol=1e-14)
 
 
 def test_signal_activation_map_uses_core_feature_definitions():
