@@ -28,7 +28,7 @@ The included Hyser and Malesevic processing pipelines operate on isometric HD-sE
 
 ## Installation
 
-Python 3.10, 3.11, and 3.12 are supported.
+Python 3.10, 3.11, and 3.12 are supported and tested in CI. Support policy will be revisited ahead of Python 3.10's scheduled upstream end of life in October 2026; it has not been dropped.
 
 ### pip
 
@@ -63,7 +63,7 @@ Optional dependency groups:
 | `dev` | build, pytest, pytest-cov, ruff | Building, testing, and linting |
 | `all` | image, hyser, malesevic extras | All optional runtime features |
 
-Install `.[hyser]` for the supported Hyser workflow described below.
+Install `.[hyser]` for the supported Hyser workflow described below. The optional `mat73` reader is GPLv3 and is included by `malesevic`, `all`, and the Docker image; see [License](#license) before redistribution.
 
 ### conda
 
@@ -84,7 +84,7 @@ docker run -it --rm finger-impedance-analysis
 
 The image installs the package non-editably with all runtime extras. Development and test dependencies are not installed.
 
-To process data mounted from the host:
+To process trusted data mounted from the host (this is not an isolation recipe for untrusted inputs):
 
 ```bash
 docker run --rm -v "$(pwd)/data:/app/data" finger-impedance-analysis \
@@ -109,6 +109,14 @@ from finger_impedance import estimate_stiffness
 # Both arrays have shape (samples, channels).
 stiffness_n_per_m = estimate_stiffness(displacement_m, force_n, epoch=250)
 ```
+
+## Input and Output Safety
+
+Recording inputs (MAT/HDF5, WFDB, numeric text, and NPZ) are assumed trusted. Native MAT/HDF5 readers can follow external links, external storage, or virtual-dataset sources **before application validation**, potentially reading files outside the recording. NPZ loading with `allow_pickle=False` prevents pickle deserialization; it is not a sandbox or a RAM/disk quota. Readers may materialize full records or decompressed arrays before validation.
+
+For untrusted recordings, use a restricted OS identity in an operator-configured isolated environment (for example, a container), with no secrets or network access, a read-only input mount, only the necessary writable output/scratch space, and explicit enforced RAM and disk limits. Use private work directories and bound runtime as needed. The application and default Docker invocation do not provide this confinement. Budget for decoded arrays, concatenated classification inputs, and temporary outputs, not just compressed file sizes.
+
+Converter/measured-stiffness NPZ files, summary CSVs, and saved plots are written to unique temporary files beside the destination, then published atomically. Existing outputs are refused unless `--overwrite` is supplied, including a competing file created during publication; overwrite uses atomic replacement. A write failure before publication leaves the previous destination intact and cleans up the temporary file. These are exception-safe, per-file guarantees, not power-loss durability or an all-or-nothing batch transaction; no file/directory `fsync` is performed, and abrupt termination can leave temporary files.
 
 ## Hyser Workflow
 
@@ -136,6 +144,8 @@ python scripts/download_hyser.py --dest data/hyser --subject 1 --session 1
 
 Use `--dry-run` to inspect the selection. Use `--all` only when every file in the PhysioNet manifest is required; it ignores subject and session filters and is substantially larger than the default 1-DoF selection.
 
+Each download uses its own unique `.part` file beside the destination and replaces the destination only after checksum verification. Rerun the same command after failure: verified files are skipped, missing or mismatched files are downloaded again, and partial downloads are not resumed. This atomic replacement does not guarantee power-loss durability.
+
 ### Process WFDB Records
 
 Run the official processor against either the download root or its `1dof_dataset` directory:
@@ -147,6 +157,15 @@ python scripts/hyser.py data/hyser \
 ```
 
 The processor pairs EMG and force records by subject, session, finger, and sample; uses each WFDB record's sampling frequency; creates non-overlapping windows; and writes one compressed schema-v2 NPZ archive per subject/session. A requested window must map to the same exact duration at both sampling rates; the default 0.25-second window is 512 EMG samples and 25 force samples. The default output names are `subjectNN_sessionN.npz`.
+
+The processor also accepts repeatable `--subject` (1-20) and `--session` (1-2) filters, selecting their intersection; omitted filters include all discovered values. After a partial batch failure, retry only unfinished sessions, for example:
+
+```bash
+python scripts/hyser.py data/hyser --output-dir data/hyser_processed \
+    --subject 1 --session 2
+```
+
+Completed outputs remain intact. A selection containing any existing output is rejected before processing unless `--overwrite` is given; that flag regenerates all selected outputs, not just failed ones. No matching sessions is an error. EMG units must be declared and homogeneous across channels and records within each session: exactly `V`, `mV`, or `uV`. Values are not automatically rescaled between units.
 
 Hyser is an isometric dataset. These outputs contain force and activation-derived metrics, but no physical stiffness estimate.
 
@@ -177,6 +196,7 @@ For `N` matched windows, `C` EMG channels, and `F` force channels, each Hyser sc
 | `force_sampling_frequency` | scalar | Source force rate in Hz |
 | `emg_epoch_samples` | scalar | Samples per EMG window |
 | `force_epoch_samples` | scalar | Samples per force window |
+| `emg_units` | `(C,)` | Source EMG units, identical across channels and session records |
 | `features` | `(N, 10*C)` | RMS, MAV, IAV, variance, WL, MF, PF, MP, TP, and SM blocks |
 | `feature_names` | `(10*C,)` | `feature:channel` name for every feature column |
 | `labels` | `(N,)` | Finger labels `1` through `5` |
@@ -185,6 +205,7 @@ For `N` matched windows, `C` EMG channels, and `F` force channels, each Hyser sc
 | `force_units` | `(F,)` | Units declared by the source WFDB force channels |
 | `source_record` | `(N,)` | Source preprocessed EMG record name |
 | `group_ids` | `(N,)` | Integer record grouping for leakage-safe data splits |
+| `epoch_start_sample` | `(N,)` | Zero-based EMG sample offset within `source_record`; resets for each record |
 | `extensor_activation` | `(N,)` | Mean extensor RMS divided by its session reference |
 | `flexor_activation` | `(N,)` | Mean flexor RMS divided by its session reference |
 | `co_contraction_index` | `(N,)` | Dimensionless antagonist balance in `[0, 1]` |
@@ -200,6 +221,8 @@ Create movement-level force and activation summaries from processed archives wit
 python scripts/hyser_all_1dof.py data/hyser_processed/*.npz \
     --output hyser_activation_proxy_summary.csv
 ```
+
+Proxy archive readers require a non-empty string `label_space`; summary rows/CSVs retain it, and summary plots reject mixed namespaces rather than equating their numeric labels. Readers validate finite, aligned arrays, `co_contraction_index` in `[0, 1]`, and non-negative `stiffness_proxy`. CSV export prefixes spreadsheet-sensitive text with an apostrophe (formula prefixes after leading whitespace, or leading tab/CR/LF); numeric measurements and raw NPZ metadata are unchanged.
 
 ## Custom Malesevic Data
 
@@ -220,7 +243,9 @@ Run the converter with explicit input and output directories:
 python scripts/main.py --input-dir males --output-dir malesevic_processed
 ```
 
-It writes compressed `data_s<subject>.npz` files with `schema_version=2`, per-muscle feature arrays, force, movement IDs, normalization references, `co_contraction_index`, and the dimensionless `stiffness_proxy`. It does not produce physical stiffness because the input schema has no displacement field.
+It writes compressed `data_s<subject>.npz` files with `schema_version=2`, `label_space=malesevic_movement_v1`, per-muscle feature arrays, force, movement IDs, normalization references, `co_contraction_index`, and the dimensionless `stiffness_proxy`. It does not produce physical stiffness because the input schema has no displacement field.
+
+Only complete, pure-label epochs with labels 0-12 are retained. Each output stores `epoch_start_sample` (`(N,)`, zero-based source offsets) and `source_sample_count` (scalar, including the incomplete tail). Transitions and invalid-label epochs leave gaps: rows are not a continuous time axis. Recover retained window start times as `epoch_start_sample / emg_sampling_frequency`; overview plots show row/epoch order, not elapsed recording time. Older archives without offsets cannot reconstruct those gaps and should be regenerated when timing matters.
 
 The converter preserves force values and labels their unit as `raw` by default. If a validated sensor calibration requires an affine conversion, pass `--force-scale`, `--force-offset`, and `--force-unit`. Sampling frequency, filter cutoffs, epoch length, and subject selection are also explicit CLI options; run `python scripts/main.py --help` for details.
 
@@ -235,7 +260,7 @@ python scripts/malesevic_all.py malesevic_processed/*.npz \
 
 ### EMG Processing
 
-Raw EMG preprocessing applies a fourth-order, zero-lag Butterworth bandpass filter along the sample axis. It preserves the signed signal so spectral, variance, and waveform-length features remain valid; amplitude features perform their own absolute-value or square operation. Cutoffs and sampling frequency are caller-configurable. Hyser processing consumes the dataset's preprocessed WFDB EMG records.
+Raw EMG preprocessing applies a fourth-order, zero-lag Butterworth bandpass filter using second-order sections (SOS) and forward-backward `sosfiltfilt` along the sample axis. It preserves the signed signal so spectral, variance, and waveform-length features remain valid; amplitude features perform their own absolute-value or square operation. Cutoffs and sampling frequency are caller-configurable. Hyser processing consumes the dataset's preprocessed WFDB EMG records.
 
 Ten features are extracted per epoch and EMG channel:
 
@@ -263,13 +288,15 @@ stiffness_proxy      = f + e
 
 The co-contraction index is zero when there is no activation or only one antagonist is active, and one when non-zero antagonist activations are balanced. The proxy tracks total normalized antagonist activation. Both are dimensionless and depend on the chosen activation references.
 
+Both APIs require identically shaped, finite, non-negative activation arrays. Normalization references are not upper bounds: normalized activation and `stiffness_proxy` can exceed one.
+
 These are explicit operational metrics, not validated substitutes for mechanical stiffness. Any use as a stiffness surrogate should be calibrated against perturbation-based stiffness measurements for the target population and apparatus.
 
 ### Physical Stiffness
 
 `estimate_stiffness` centers synchronized displacement and force within each epoch and computes their least-squares slope. The output unit is force divided by displacement. Meaningful use requires calibrated sensors, temporal synchronization, matching channels, and measurable displacement excitation in every epoch. Set `min_displacement_range` to the calibrated displacement-sensor resolution so unresolved motion is rejected.
 
-The measured-stiffness command accepts a safe NPZ containing `displacement`, `force`, `epoch`, `force_unit`, and `displacement_unit`, then writes a schema-v2 NPZ containing the estimate and explicit units:
+The measured-stiffness command loads an NPZ with `allow_pickle=False`, requiring `displacement`, `force`, `epoch`, `force_unit`, and `displacement_unit`, then writes a schema-v2 NPZ containing the estimate and explicit units:
 
 ```bash
 python -m finger_impedance.analysis.force measured_input.npz measured_stiffness.npz
@@ -281,6 +308,8 @@ The `tfestimate` module also provides generic H1, H2, and FFT transfer-function 
 
 The package includes EMG movement-classification helpers and regression metrics including R2, MAE, MSE, RMSE, normalized RMSE, and VAF.
 
+For `(samples, outputs)` arrays, `rmspe` is RMS **prediction** error using the residual vector norm per sample, not a percentage: `sqrt(sum(error**2) / samples)`. `rmse` and the `RMSE`/`RMSEP` columns of `evaluate_regression_metrics` average squared scalar errors across samples and outputs before taking the square root. Thus `rmspe = sqrt(outputs) * rmse`; they agree for a single signal, including singleton row/column inputs.
+
 Evaluate schema-v2 feature archives with grouped cross-validation:
 
 ```bash
@@ -290,7 +319,11 @@ python -m finger_impedance.classification.emg_classifier \
 
 Files are grouped by `subject_id` by default, so pass at least two subjects. Use `--group-by record` for within-subject Hyser experiments or `--group-by file` for explicitly independent files. Scaling is fitted independently inside each training fold.
 
+Both classifier file loaders reject duplicate input files, including symlink and hard-link aliases. EMG files must have compatible feature and preprocessing metadata: positive sampling/window values, integral epoch/grid dimensions, consistent window duration, and valid filter cutoffs/grid widths for muscle features. For dense feature archives, `emg_units` participates in compatibility: older schema-v2 files without it may be combined with each other, but not with new files that declare it; declared unit tuples must match. Regenerate old Hyser outputs to combine generations without guessing units.
+
 The image-classifier CLI accepts schema-v2 NPZ archives containing fixed-size `canny_ext`, `canny_flex`, `Harris_ext`, and `Harris_flex` arrays plus `movement_id`, `label_space`, and an `image_feature_signature` describing the extraction settings. It rejects inconsistent shapes or signatures instead of truncating features.
+
+Image evaluation warns and omits inapplicable estimators from returned scores, rather than inventing scores: `LinDisc` needs enough training samples and within-class variation; `GaussianNB` needs training variation. `ABC` is omitted for constant training features with equally frequent classes, but an imbalanced majority-class baseline remains valid. Every realized fold still requires at least two training classes and a non-empty test set.
 
 ## Project Layout
 
@@ -319,11 +352,27 @@ examples/
 make install-dev
 make lint
 make test
+make test-coverage
 make build
 make docker-build
 ```
 
-`make lint` checks package code, scripts, examples, and tests. `make test` enforces the coverage floor over the critical `finger_impedance.core` logic. `make build` creates both source and wheel distributions in `dist/`.
+`make lint` checks package code, scripts, examples, and tests. `make test` enforces the 80% coverage floor over `finger_impedance.core`. `make test-coverage` reports line and branch coverage across the full package and `scripts`, without a separate full-package floor. `make build` creates both source and wheel distributions in `dist/`.
+
+Pipeline tests include offline, generated WFDB records read by the real `wfdb` reader and MATLAB-v7.3-style HDF5 datasets read by `mat73`, alongside mocked failure tests. Install the corresponding extras to avoid reader-test skips. These small fixtures test reader integration, not the full published datasets.
+
+### Manual Interactive Check
+
+With `.[image]` installed and a GUI-capable Matplotlib backend (not `Agg`), use trusted, preprocessed mV text inputs: extensor and flexor arrays of shape `(samples, 64)` for 8x8 grids, and a `(samples,)` numeric label vector. Use equal sample counts, non-zero activation in both muscles, and at least two complete epochs. The CLI input shapes and figure lifecycle are also exercised in `tests/test_visualization.py::test_interactive_figures_closed_on_success_and_failure`.
+
+```bash
+python -m finger_impedance.visualization.interactive_plot \
+    extensor.txt flexor.txt labels.txt --epoch-size 200 --sampling-frequency 2048
+```
+
+1. Confirm the activation/slider, mean-activation, and image-feature windows appear.
+2. Move the slider to 0, 50, and 100%; check both maps, bars, annotations, and movement text update. Time should correspond to the selected epoch's start (`index * 200 / 2048` seconds); a mixed-label epoch should display `transition`.
+3. Close all three windows and confirm the process exits. Repeat the command to check a fresh session. Headless tests do not replace this GUI interaction check.
 
 ## Citation
 
@@ -340,4 +389,6 @@ If you use this framework in your research, cite this repository:
 
 ## License
 
-MIT License. See [LICENSE.md](LICENSE.md).
+The project's own source is MIT-licensed; see [LICENSE.md](LICENSE.md). This is not an MIT-only license claim for dependencies or bundled artifacts.
+
+The optional MATLAB reader [mat73](https://github.com/skjerns/mat7.3/blob/v0.65/LICENSE) (locked version 0.65) is GPLv3 and is installed by the `malesevic`/`all` extras and Docker image. Before redistributing dependency-containing artifacts, review the actual artifact's third-party notices, license texts, and applicable corresponding-source/source-offer obligations. This includes transitive packages and native wheel/image components, such as certifi's MPL-2.0 terms and OpenCV's bundled-library notices. Redistribution terms and source arrangements remain a maintainer decision requiring artifact-specific review; this disclosure is not a completed compliance review or legal conclusion.

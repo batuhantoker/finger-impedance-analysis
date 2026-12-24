@@ -1,4 +1,4 @@
-.PHONY: install install-dev test lint build docker-build clean help
+.PHONY: install install-dev test test-coverage lint build docker-build clean help
 
 PYTHON ?= python
 PIP    ?= pip
@@ -8,6 +8,7 @@ help:
 	@echo "  install       Install the package and core dependencies"
 	@echo "  install-dev   Install build, test, and lint tools"
 	@echo "  test          Run the test suite"
+	@echo "  test-coverage Report package and script branch coverage"
 	@echo "  lint          Run ruff linter"
 	@echo "  build         Build the source and wheel distributions"
 	@echo "  docker-build  Build the Docker image"
@@ -21,6 +22,9 @@ install-dev:
 
 test:
 	$(PYTHON) -m pytest tests/ --cov=finger_impedance/core --cov-report=term-missing --cov-fail-under=80
+
+test-coverage:
+	$(PYTHON) -m pytest tests/ --cov=finger_impedance --cov=scripts --cov-branch --cov-report=term-missing
 
 lint:
 	$(PYTHON) -m ruff check finger_impedance/ scripts/ examples/ tests/

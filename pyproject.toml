@@ -47,7 +47,7 @@ malesevic = [
 ]
 dev = [
     "build>=1.2",
-    "pytest>=7.4",
+    "pytest>=9.0.3",
     "pytest-cov>=4.1",
     "ruff>=0.1",
 ]
