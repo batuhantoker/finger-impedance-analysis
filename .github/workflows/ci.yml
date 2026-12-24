@@ -59,6 +59,10 @@ jobs:
       - name: Run tests
         run: uv run --no-sync make test
 
+      - name: Report full branch coverage
+        if: matrix.python-version == '3.12'
+        run: uv run --no-sync make test-coverage
+
       - name: Smoke-test quickstart
         run: uv run --no-sync python examples/quickstart.py
 
@@ -81,7 +85,7 @@ jobs:
       - name: Install minimum direct dependencies
         run: |
           uv venv --python "3.10"
-          uv pip install --resolution lowest-direct -e ".[dev,hyser,malesevic]"
+          uv pip install --resolution lowest-direct -e ".[dev,all]"
 
       - name: Run tests
         run: uv run --no-sync python -m pytest tests/
@@ -112,4 +116,7 @@ jobs:
 
       - name: Smoke-test installed wheel
         working-directory: ${{ runner.temp }}
-        run: python -c "import finger_impedance; print(finger_impedance.__version__)"
+        run: |
+          python -c "import finger_impedance; import numpy as np; x = np.arange(8.); np.testing.assert_allclose(finger_impedance.estimate_stiffness(x, 3*x, 4), 3); print(finger_impedance.__version__)"
+          python -m finger_impedance.analysis.force --help
+          python -m finger_impedance.classification.emg_classifier --help
