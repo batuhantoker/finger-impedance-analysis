@@ -2,6 +2,8 @@
 
 import hashlib
 import io
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -183,3 +185,83 @@ def test_main_aggregates_failures_without_network(tmp_path, monkeypatch):
 
     assert result == 1
     assert [call[0] for call in attempted] == entries
+
+
+def test_interrupted_multichunk_download_preserves_existing_file(tmp_path, monkeypatch):
+    destination = tmp_path / "record.dat"
+    destination.write_bytes(b"keep")
+
+    class InterruptedResponse(_FakeResponse):
+        def read(self, size=-1):
+            if self.tell() >= 8:
+                raise OSError("connection interrupted")
+            return super().read(size)
+
+    monkeypatch.setattr(download_hyser, "CHUNK_SIZE", 4)
+    monkeypatch.setattr(
+        download_hyser.urllib.request,
+        "urlopen",
+        lambda *args, **kwargs: InterruptedResponse(b"a" * 16),
+    )
+    assert not download_hyser.download_file(_entry("record.dat", b"a" * 16), tmp_path)
+    assert destination.read_bytes() == b"keep"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_partial_symlink_is_not_touched(tmp_path, monkeypatch):
+    target = tmp_path / "unrelated.dat"
+    target.write_bytes(b"keep")
+    legacy_partial = tmp_path / "record.dat.part"
+    legacy_partial.symlink_to(target)
+    monkeypatch.setattr(
+        download_hyser.urllib.request,
+        "urlopen",
+        lambda *args, **kwargs: _FakeResponse(b"wrong"),
+    )
+    assert not download_hyser.download_file(_entry("record.dat"), tmp_path)
+    assert target.read_bytes() == b"keep"
+    assert legacy_partial.is_symlink()
+    assert not (tmp_path / "record.dat").exists()
+
+
+def test_overlapping_download_failure_cannot_remove_other_partial(tmp_path, monkeypatch):
+    good_read_started = Event()
+    bad_finished = Event()
+    contents = b"verified"
+
+    def wait_for_bad_download():
+        good_read_started.set()
+        assert bad_finished.wait(10), "second download did not finish"
+
+    def response(url, *, timeout):
+        if timeout == 1:
+            return _FakeResponse(contents, on_read=wait_for_bad_download)
+        return _FakeResponse(b"wrong")
+
+    monkeypatch.setattr(download_hyser.urllib.request, "urlopen", response)
+    entry = _entry("record.dat", contents)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        good = executor.submit(download_hyser.download_file, entry, tmp_path, timeout=1)
+        try:
+            assert good_read_started.wait(10), "first download did not start"
+            assert not download_hyser.download_file(entry, tmp_path, timeout=2)
+        finally:
+            bad_finished.set()
+        assert good.result(timeout=10)
+    assert (tmp_path / "record.dat").read_bytes() == contents
+    assert list(tmp_path.iterdir()) == [tmp_path / "record.dat"]
+
+
+def test_destination_symlink_escape_is_rejected(tmp_path, monkeypatch):
+    root = tmp_path / "downloads"
+    root.mkdir()
+    target = tmp_path / "unrelated.dat"
+    target.write_bytes(b"keep")
+    (root / "record.dat").symlink_to(target)
+
+    def unexpected_network(*args, **kwargs):
+        pytest.fail("unsafe destination must be rejected before downloading")
+
+    monkeypatch.setattr(download_hyser.urllib.request, "urlopen", unexpected_network)
+    assert not download_hyser.download_file(_entry("record.dat"), root)
+    assert target.read_bytes() == b"keep"

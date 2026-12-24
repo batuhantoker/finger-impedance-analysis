@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import re
 import sys
+import tempfile
 import urllib.request
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -163,13 +164,19 @@ def download_file(
             return True
 
         destination.parent.mkdir(parents=True, exist_ok=True)
-        partial_path = _destination_path(dest_root, f"{entry.path}.part")
-        clean_partial = True
         digest = hashlib.sha256()
 
         print(f"  [download] {entry.path}")
-        with urllib.request.urlopen(url, timeout=timeout) as response:
-            with partial_path.open("wb") as output:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{destination.name}-",
+            suffix=".part",
+            dir=destination.parent,
+            delete=False,
+        ) as output:
+            partial_path = Path(output.name)
+            clean_partial = True
+            with urllib.request.urlopen(url, timeout=timeout) as response:
                 while chunk := response.read(CHUNK_SIZE):
                     output.write(chunk)
                     digest.update(chunk)

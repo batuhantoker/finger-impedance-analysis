@@ -52,8 +52,8 @@ class tfest:
 
     def transfer_function_H(self, fs, method="h1", nperseg=None):
         """Return the estimated response and corresponding frequencies in Hz."""
-        if fs <= 0:
-            raise ValueError("fs must be positive")
+        if not np.isfinite(fs) or fs <= 0:
+            raise ValueError("fs must be finite and positive")
         if method == "fft":
             u_f = np.fft.rfft(self.u)
             y_f = np.fft.rfft(self.y)
@@ -106,7 +106,11 @@ class tfest:
         regularization=0,
         nperseg=None,
     ):
-        """Fit numerator and monic-denominator coefficients to the response."""
+        """Fit numerator and monic-denominator coefficients to the response.
+
+        Exceptions and unsuccessful optimizer results leave the previous fit intact.
+        The returned optimizer result reports whether the new fit succeeded.
+        """
         if not isinstance(nzeros, int) or nzeros < 0:
             raise ValueError("nzeros must be a non-negative integer")
         if not isinstance(npoles, int) or npoles < 0:
@@ -114,23 +118,29 @@ class tfest:
         if not np.isfinite(regularization) or regularization < 0:
             raise ValueError("regularization must be finite and non-negative")
         numerator_count = nzeros + 1
-        self.npoles = npoles
-        self.nzeros = nzeros
-        self.numerator_count = numerator_count
-
         x0 = np.full(numerator_count + npoles, init_value, dtype=float)
-        H, frequency = self.transfer_function_H(fs, method=method, nperseg=nperseg)
+        previous_frequency, previous_H = self.frequency, self.H
+        try:
+            H, frequency = self.transfer_function_H(fs, method=method, nperseg=nperseg)
 
-        def pass_to_loss(x):
-            return self.loss(x, numerator_count, frequency, H, regularization)
+            def pass_to_loss(x):
+                return self.loss(x, numerator_count, frequency, H, regularization)
 
-        self.res = minimize(
-            pass_to_loss,
-            x0,
-            method="nelder-mead",
-            options={"xatol": 1e-3, "disp": False} if options is None else options,
-        )
-        return self.res
+            result = minimize(
+                pass_to_loss,
+                x0,
+                method="nelder-mead",
+                options={"xatol": 1e-3, "disp": False} if options is None else options,
+            )
+        finally:
+            self.frequency, self.H = previous_frequency, previous_H
+        if result.success:
+            self.res = result
+            self.npoles = npoles
+            self.nzeros = nzeros
+            self.numerator_count = numerator_count
+            self.frequency, self.H = frequency, H
+        return result
 
     def get_transfer_function(self):
         """Return the fitted SciPy continuous-time transfer function."""

@@ -1,6 +1,7 @@
 """Tests for Butterworth filter design and application."""
 
 import numpy as np
+import pytest
 
 from finger_impedance.core.functions import (
     butter_bandpass,
@@ -63,6 +64,25 @@ class TestButterBandpass:
 
 
 class TestZeroLagFilter:
+    @pytest.mark.parametrize("axis", [0, 1, -1])
+    def test_narrow_band_is_stable_and_zero_phase(self, axis):
+        fs = 1000
+        t = np.arange(20_000) / fs
+        carrier = np.sin(2 * np.pi * 10 * t)
+        data = np.column_stack((carrier, 2 * carrier + np.sin(2 * np.pi * 100 * t)))
+        if axis != 0:
+            data = data.T
+
+        result = zero_lag_filter(data, 9, 11, fs, order=5, axis=axis)
+
+        assert result.shape == data.shape
+        assert np.all(np.isfinite(result))
+        if axis != 0:
+            result = result.T
+        interior = slice(5000, -5000)
+        np.testing.assert_allclose(result[interior, 0], carrier[interior], atol=0.002)
+        np.testing.assert_allclose(result[interior, 1], 2 * carrier[interior], atol=0.004)
+
     def test_output_length_matches_input(self):
         x = _sine(100.0)
         y = zero_lag_filter(x, 15.0, 350.0, FS, order=4)

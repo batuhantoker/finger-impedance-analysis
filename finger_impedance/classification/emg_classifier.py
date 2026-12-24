@@ -15,6 +15,9 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
+from finger_impedance._io import atomic_output_path
+from finger_impedance._validation import validate_schema_version, validate_unique_paths
+
 SCHEMA_VERSION = 2
 SCHEMA_VERSION_KEY = "schema_version"
 LABEL_KEYS = ("movement_id", "labels")
@@ -36,19 +39,13 @@ MUSCLE_FEATURE_KEYS = (
 )
 
 
-def _validate_schema_version(value: np.ndarray, path: Path) -> None:
-    version = np.asarray(value)
-    if version.size != 1 or str(version.item()).lower().removeprefix("v") not in {"2", "2.0"}:
-        raise ValueError(f"{path}: {SCHEMA_VERSION_KEY!r} must be {SCHEMA_VERSION}")
-
-
 def _load_feature_file(
     path: Path,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, int, tuple[object, ...]]:
     with np.load(path, allow_pickle=False) as data:
         if SCHEMA_VERSION_KEY not in data:
             raise ValueError(f"{path}: missing required key: {SCHEMA_VERSION_KEY}")
-        _validate_schema_version(data[SCHEMA_VERSION_KEY], path)
+        validate_schema_version(data[SCHEMA_VERSION_KEY], path)
         label_key = next((key for key in LABEL_KEYS if key in data), None)
         if label_key is None:
             raise ValueError(f"{path}: missing a label array ('movement_id' or 'labels')")
@@ -64,14 +61,21 @@ def _load_feature_file(
         metadata = []
         for key in METADATA_KEYS:
             value = np.asarray(data[key])
-            if value.size != 1 or value.dtype.kind not in "iufUS":
-                raise ValueError(f"{path}: {key!r} must be a numeric or string scalar")
+            if value.size != 1:
+                raise ValueError(f"{path}: {key!r} must be a scalar")
             item = value.item()
-            if value.dtype.kind in "iuf" and not np.isfinite(item):
-                raise ValueError(f"{path}: {key!r} must be finite")
-            if value.dtype.kind in "US" and not str(item):
-                raise ValueError(f"{path}: {key!r} must not be empty")
+            if key == "label_space":
+                if value.dtype.kind not in "US" or not item.strip():
+                    raise ValueError(f"{path}: {key!r} must be a non-empty string")
+            elif value.dtype.kind not in "iuf" or not np.isfinite(item) or item <= 0:
+                raise ValueError(f"{path}: {key!r} must be a positive finite number")
+            elif key == "emg_epoch_samples" and item != int(item):
+                raise ValueError(f"{path}: {key!r} must be a positive integer")
             metadata.append(item)
+        if not np.isclose(metadata[1], metadata[3] / metadata[2], rtol=1e-6, atol=0):
+            raise ValueError(
+                f"{path}: window duration must match emg_epoch_samples / sampling frequency"
+            )
         if "subject_id" not in data:
             raise ValueError(f"{path}: missing metadata: subject_id")
         subject_id_array = np.asarray(data["subject_id"])
@@ -79,6 +83,7 @@ def _load_feature_file(
             raise ValueError(f"{path}: 'subject_id' must be an integer scalar")
         subject_id = int(subject_id_array.item())
 
+        emg_units = None
         if "features" in data:
             features = np.asarray(data["features"])
             if "feature_names" not in data:
@@ -87,6 +92,18 @@ def _load_feature_file(
             if feature_names.ndim != 1 or feature_names.dtype.kind not in "US":
                 raise ValueError(f"{path}: 'feature_names' must be a one-dimensional string array")
             feature_signature: tuple[object, ...] = tuple(feature_names.astype(str))
+            if "emg_units" in data:
+                units = np.asarray(data["emg_units"])
+                if (
+                    units.ndim != 1
+                    or units.size == 0
+                    or units.dtype.kind not in "US"
+                    or any(not unit.strip() for unit in units)
+                ):
+                    raise ValueError(
+                        f"{path}: 'emg_units' must be a non-empty per-channel string array"
+                    )
+                emg_units = tuple(units.astype(str))
         else:
             missing = [key for key in MUSCLE_FEATURE_KEYS if key not in data]
             if missing:
@@ -120,19 +137,38 @@ def _load_feature_file(
                 or flexor_shape_array.ndim != 1
                 or extensor_shape_array.size != 2
                 or flexor_shape_array.size != 2
+                or extensor_shape_array.dtype.kind not in "iuf"
+                or flexor_shape_array.dtype.kind not in "iuf"
+                or not np.all(np.isfinite(extensor_shape_array))
+                or not np.all(np.isfinite(flexor_shape_array))
                 or np.any(extensor_shape_array <= 0)
                 or np.any(flexor_shape_array <= 0)
+                or np.any(extensor_shape_array != np.floor(extensor_shape_array))
+                or np.any(flexor_shape_array != np.floor(flexor_shape_array))
             ):
-                raise ValueError(f"{path}: EMG grid shapes must contain two positive dimensions")
-            if lowcut.size != 1 or highcut.size != 1:
+                raise ValueError(
+                    f"{path}: EMG grid shapes must contain two positive integer dimensions"
+                )
+            if (
+                lowcut.size != 1
+                or highcut.size != 1
+                or lowcut.dtype.kind not in "iuf"
+                or highcut.dtype.kind not in "iuf"
+            ):
                 raise ValueError(f"{path}: filter cutoffs must be numeric scalars")
             lowcut_value = float(lowcut.item())
             highcut_value = float(highcut.item())
             emg_fs = float(metadata[2])
             if not 0 < lowcut_value < highcut_value < emg_fs / 2:
                 raise ValueError(f"{path}: invalid filter cutoff metadata")
-            extensor_shape = tuple(extensor_shape_array.astype(int))
-            flexor_shape = tuple(flexor_shape_array.astype(int))
+            extensor_shape = tuple(int(dimension) for dimension in extensor_shape_array)
+            flexor_shape = tuple(int(dimension) for dimension in flexor_shape_array)
+            for key, array in zip(MUSCLE_FEATURE_KEYS, arrays):
+                shape = flexor_shape if key.endswith("_flex") else extensor_shape
+                if array.shape != (labels.size, shape[0] * shape[1]):
+                    raise ValueError(
+                        f"{path}: {key!r} must match sample count and its muscle grid width"
+                    )
             feature_signature = (
                 "muscle",
                 str(layout.item()),
@@ -159,7 +195,7 @@ def _load_feature_file(
             if groups.dtype.kind not in "biuf" or not np.all(np.isfinite(groups)):
                 raise ValueError(f"{path}: 'group_ids' must contain finite numeric values")
 
-    signature = (*metadata, *feature_signature)
+    signature = (*metadata, *feature_signature, emg_units)
     return features.astype(float, copy=False), labels, groups, subject_id, signature
 
 
@@ -176,6 +212,7 @@ def load_feature_files(
         raise ValueError("at least one NPZ file is required")
     if group_by not in {"subject", "file", "record"}:
         raise ValueError("group_by must be 'subject', 'file', or 'record'")
+    validate_unique_paths(input_paths)
 
     feature_sets = []
     label_sets = []
@@ -301,24 +338,21 @@ def _save_score_plot(
     *,
     overwrite: bool = False,
 ) -> None:
-    import matplotlib
-
     if not output_path.suffix:
         raise ValueError("plot output path must include a file extension")
-    if output_path.exists() and not overwrite:
-        raise FileExistsError(f"output already exists: {output_path}")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     figure, axis = plt.subplots(figsize=(10, 5))
-    axis.boxplot(list(scores.values()))
-    axis.set_xticks(range(1, len(scores) + 1), list(scores))
-    axis.set_title("EMG Classifier Comparison")
-    axis.set_ylabel("Accuracy (0-1)")
-    figure.tight_layout()
-    figure.savefig(output_path, dpi=150)
-    plt.close(figure)
+    try:
+        axis.boxplot(list(scores.values()))
+        axis.set_xticks(range(1, len(scores) + 1), list(scores))
+        axis.set_title("EMG Classifier Comparison")
+        axis.set_ylabel("Accuracy (0-1)")
+        figure.tight_layout()
+        with atomic_output_path(output_path, overwrite=overwrite) as temporary:
+            figure.savefig(temporary, dpi=150)
+    finally:
+        plt.close(figure)
 
 
 def _build_parser() -> argparse.ArgumentParser:

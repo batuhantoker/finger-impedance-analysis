@@ -36,8 +36,10 @@ data/
 *.png
 *.pdf
 
-# Local report
-/report/Progress_Report__PhD__Copy_/
+# Local only: this repo is public
+/report/
+/experiments/
+/sast/
 
 # Claude
 .claude/

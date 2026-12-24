@@ -9,11 +9,14 @@ from pathlib import Path
 
 import numpy as np
 
-SCHEMA_VERSION = 2
+from finger_impedance._io import atomic_output_path
+from finger_impedance._validation import validate_proxy_metrics, validate_schema_version
+
 LABEL_KEYS = ("movement_id", "labels")
 VALUE_KEYS = ("co_contraction_index", "stiffness_proxy", "force")
 SUMMARY_FIELDS = (
     "file",
+    "label_space",
     "movement_label",
     "sample_count",
     "co_contraction_index_mean",
@@ -27,16 +30,15 @@ SummaryValue = str | int | float
 SummaryRow = dict[str, SummaryValue]
 
 
-def _validate_schema_version(value: np.ndarray, path: Path) -> None:
-    version = np.asarray(value)
-    if version.size != 1 or str(version.item()).lower().removeprefix("v") not in {
-        "2",
-        "2.0",
-    }:
-        raise ValueError(f"{path}: 'schema_version' must be {SCHEMA_VERSION}")
-
-
 def _validate_proxy_arrays(data: Mapping[str, np.ndarray], source: str) -> ProxyData:
+    if "label_space" not in data:
+        raise ValueError(f"{source}: missing required key: label_space")
+    label_space = np.asarray(data["label_space"])
+    if label_space.size != 1 or label_space.dtype.kind not in "US":
+        raise ValueError(f"{source}: 'label_space' must be a non-empty string scalar")
+    label_space = label_space.astype(str).reshape(())
+    if not label_space.item().strip():
+        raise ValueError(f"{source}: 'label_space' must be a non-empty string scalar")
     label_key = next((key for key in LABEL_KEYS if key in data), None)
     if label_key is None:
         raise ValueError(f"{source}: missing a label array ('movement_id' or 'labels')")
@@ -52,7 +54,7 @@ def _validate_proxy_arrays(data: Mapping[str, np.ndarray], source: str) -> Proxy
     elif labels.dtype.kind != "U":
         raise ValueError(f"{source}: '{label_key}' must contain numeric or string labels")
 
-    arrays: ProxyData = {"labels": labels}
+    arrays: ProxyData = {"labels": labels, "label_space": label_space}
     for key in VALUE_KEYS:
         if key not in data:
             raise ValueError(f"{source}: missing required key: {key}")
@@ -72,6 +74,8 @@ def _validate_proxy_arrays(data: Mapping[str, np.ndarray], source: str) -> Proxy
         if array.dtype.kind not in "iuf" or not np.all(np.isfinite(array)):
             raise ValueError(f"{source}: '{key}' must contain finite numeric values")
         arrays[key] = array.astype(float, copy=False)
+
+    validate_proxy_metrics(arrays["co_contraction_index"], arrays["stiffness_proxy"], source)
 
     missing_force_metadata = [key for key in ("force_names", "force_units") if key not in data]
     if missing_force_metadata:
@@ -98,7 +102,7 @@ def load_proxy_file(path: str | Path) -> ProxyData:
         if "schema_version" not in archive:
             raise ValueError(f"{input_path}: missing required key: schema_version")
         try:
-            _validate_schema_version(archive["schema_version"], input_path)
+            validate_schema_version(archive["schema_version"], input_path)
             label_key = next((key for key in LABEL_KEYS if key in archive), None)
             if label_key is None:
                 raise ValueError(f"{input_path}: missing a label array ('movement_id' or 'labels')")
@@ -106,7 +110,7 @@ def load_proxy_file(path: str | Path) -> ProxyData:
                 label_key: archive[label_key],
                 **{
                     key: archive[key]
-                    for key in (*VALUE_KEYS, "force_names", "force_units")
+                    for key in (*VALUE_KEYS, "force_names", "force_units", "label_space")
                     if key in archive
                 },
             }
@@ -139,6 +143,7 @@ def summarize_proxy_data(
         label_value = label.item() if isinstance(label, np.generic) else label
         row: SummaryRow = {
             "file": source_name,
+            "label_space": arrays["label_space"].item(),
             "movement_label": label_value,
             "sample_count": int(np.count_nonzero(selected)),
             "co_contraction_index_mean": float(np.mean(co_contraction)),
@@ -216,16 +221,25 @@ def write_proxy_summary_csv(
     *,
     overwrite: bool = False,
 ) -> Path:
-    """Write movement-level proxy summaries to CSV."""
+    """Write summaries, prefixing spreadsheet-sensitive text cells with an apostrophe."""
     if not rows:
         raise ValueError("summary must contain at least one row")
     path = Path(output_path)
     _validate_output_path(path, overwrite=overwrite, required_suffix=".csv")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as output_file:
-        writer = csv.DictWriter(output_file, fieldnames=_summary_fieldnames(rows))
-        writer.writeheader()
-        writer.writerows(rows)
+    with atomic_output_path(path, overwrite=overwrite) as temporary:
+        with temporary.open("w", encoding="utf-8", newline="") as output_file:
+            writer = csv.DictWriter(output_file, fieldnames=_summary_fieldnames(rows))
+            writer.writeheader()
+            for row in rows:
+                safe_row = {}
+                for key, value in row.items():
+                    if isinstance(value, str) and (
+                        value.lstrip().startswith(("=", "+", "-", "@"))
+                        or value.startswith(("\t", "\r", "\n"))
+                    ):
+                        value = "'" + value
+                    safe_row[key] = value
+                writer.writerow(safe_row)
     return path
 
 
@@ -239,9 +253,14 @@ def save_proxy_summary_plot(
     if not rows:
         raise ValueError("summary must contain at least one row")
 
-    import matplotlib
+    path = Path(output_path)
+    _validate_output_path(path, overwrite=overwrite)
+    label_spaces = [row.get("label_space") for row in rows]
+    if any(not isinstance(space, str) or not space.strip() for space in label_spaces):
+        raise ValueError("each summary row requires a non-empty label_space")
+    if len(set(label_spaces)) != 1:
+        raise ValueError("cannot plot incompatible label_space namespaces together")
 
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     sources = list(dict.fromkeys(str(row["file"]) for row in rows))
@@ -254,36 +273,36 @@ def save_proxy_summary_plot(
     offsets = np.linspace(-0.2, 0.2, len(sources)) if len(sources) > 1 else np.zeros(1)
 
     figure, axis = plt.subplots(figsize=(max(7.0, len(label_keys) * 0.8), 4.5))
-    for source, offset in zip(sources, offsets):
-        source_rows = [row for row in rows if str(row["file"]) == source]
-        positions = [
-            label_positions[(type(row["movement_label"]).__name__, str(row["movement_label"]))]
-            + offset
-            for row in source_rows
-        ]
-        axis.errorbar(
-            positions,
-            [float(row["stiffness_proxy_mean"]) for row in source_rows],
-            yerr=[float(row["stiffness_proxy_std"]) for row in source_rows],
-            fmt="o",
-            capsize=3,
-            label=Path(source).name,
-        )
+    try:
+        for source, offset in zip(sources, offsets):
+            source_rows = [row for row in rows if str(row["file"]) == source]
+            positions = [
+                label_positions[(type(row["movement_label"]).__name__, str(row["movement_label"]))]
+                + offset
+                for row in source_rows
+            ]
+            axis.errorbar(
+                positions,
+                [float(row["stiffness_proxy_mean"]) for row in source_rows],
+                yerr=[float(row["stiffness_proxy_std"]) for row in source_rows],
+                fmt="o",
+                capsize=3,
+                label=Path(source).name,
+            )
 
-    axis.set_xticks(range(len(label_keys)), [label for _, label in label_keys])
-    axis.set_xlabel("Movement label")
-    axis.set_ylabel("Dimensionless stiffness proxy")
-    axis.set_title("Activation-based proxy by movement label")
-    if len(sources) > 1:
-        axis.legend(title="Input file")
-    axis.grid(axis="y", alpha=0.25)
-    figure.tight_layout()
+        axis.set_xticks(range(len(label_keys)), [label for _, label in label_keys])
+        axis.set_xlabel(f"Movement label ({label_spaces[0]})")
+        axis.set_ylabel("Dimensionless stiffness proxy")
+        axis.set_title("Activation-based proxy by movement label")
+        if len(sources) > 1:
+            axis.legend(title="Input file")
+        axis.grid(axis="y", alpha=0.25)
+        figure.tight_layout()
 
-    path = Path(output_path)
-    _validate_output_path(path, overwrite=overwrite)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(path, dpi=150)
-    plt.close(figure)
+        with atomic_output_path(path, overwrite=overwrite) as temporary:
+            figure.savefig(temporary, dpi=150)
+    finally:
+        plt.close(figure)
     return path
 
 

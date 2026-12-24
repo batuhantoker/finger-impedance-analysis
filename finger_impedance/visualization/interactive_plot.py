@@ -6,16 +6,15 @@ contraction percentages, local maxima detection, and image feature extraction
 """
 
 import argparse
+from contextlib import ExitStack
 from pathlib import Path
 from typing import List, Tuple
 
 import cv2 as cv
 import matplotlib.pyplot as plt
 import numpy as np
-import scipy
 import scipy.ndimage
 from matplotlib.widgets import Slider
-from scipy.signal import butter, lfilter
 from skimage.feature import (
     corner_harris,
     corner_peaks,
@@ -25,6 +24,8 @@ from skimage.feature import (
 from skimage.transform import resize
 from sklearn.cluster import MeanShift, estimate_bandwidth
 
+from finger_impedance.core.functions import butter_lowpass as butter_lowpass
+from finger_impedance.core.functions import butter_lowpass_filter as core_lowpass_filter
 from finger_impedance.core.functions import class_map as epoch_class_map
 from finger_impedance.core.functions import co_contraction_index
 
@@ -116,16 +117,9 @@ def mvc_calculator(ext: np.ndarray, flex: np.ndarray) -> Tuple[np.ndarray, np.nd
     return mvc_ext, mvc_flex
 
 
-def butter_lowpass(cutoff: float, fs: float, order: int = 5) -> Tuple[np.ndarray, np.ndarray]:
-    """Design a lowpass Butterworth filter (local copy for standalone use)."""
-    return butter(order, cutoff, fs=fs, btype="low", analog=False)
-
-
 def butter_lowpass_filter(data: np.ndarray, cutoff: float, fs: float, order: int = 5) -> np.ndarray:
-    """Apply a lowpass Butterworth filter (local copy for standalone use)."""
-    b, a = butter_lowpass(cutoff, fs, order=order)
-    y = lfilter(b, a, data)
-    return y
+    """Apply the core lowpass filter along the sample axis."""
+    return core_lowpass_filter(data, cutoff, fs, order=order, axis=0)
 
 
 def intensity_max(data: np.ndarray) -> Tuple[np.ndarray, float]:
@@ -295,125 +289,125 @@ if __name__ == "__main__":
     threshold_max = max(cbar_lim2)
     neighborhood_size = 3
 
-    # --- Interactive plot setup ---
+    with ExitStack() as figures:
+        fig, axs = plt.subplots(nrows=1, ncols=3, figsize=(12, 5))
+        figures.callback(plt.close, fig)
 
-    fig, axs = plt.subplots(nrows=1, ncols=3, figsize=(12, 5))
+        fig.subplots_adjust(bottom=0.25)
+        axs[1].set_title("Extensor")
+        axs[2].set_title("Flexor")
+        axs[0].set_title("Normalized activation")
 
-    plt.subplots_adjust(bottom=0.25)
-    axs[1].set_title("Extensor")
-    axs[2].set_title("Flexor")
-    axs[0].set_title("Normalized activation")
+        Z0, Z, Z1, Z2, Z3, time_sec, current_action = map_values(0)
 
-    Z0, Z, Z1, Z2, Z3, time_sec, current_action = map_values(0)
+        contraction_values = [100 * Z, 100 * Z1, 100 * Z0]
+        im = axs[0].bar(contraction_index, contraction_values)
 
-    contraction_values = [100 * Z, 100 * Z1, 100 * Z0]
-    im = axs[0].bar(contraction_index, contraction_values)
+        annotations = [
+            axs[0].annotate(str(round(value)), xy=(label, value), ha="center", va="bottom")
+            for label, value in zip(contraction_index, contraction_values)
+        ]
 
-    annotations = [
-        axs[0].annotate(str(round(value)), xy=(label, value), ha="center", va="bottom")
-        for label, value in zip(contraction_index, contraction_values)
-    ]
+        axs[0].set_ylim([0, 100])
 
-    axs[0].set_ylim([0, 100])
+        typedraw = "none"
+        im3 = axs[1].imshow(np.asarray(Z3), interpolation=typedraw)
+        im4 = axs[2].imshow(np.asarray(Z2), interpolation=typedraw)
+        im3.set_cmap("jet")
+        im4.set_cmap("jet")
+        text_time = axs[2].text(-10, 9, f"time: {time_sec} seconds", fontsize=10)
+        text_action = axs[2].text(0, 9, current_action, fontsize=10)
 
-    typedraw = "none"
-    im3 = axs[1].imshow(np.asarray(Z3), interpolation=typedraw)
-    im4 = axs[2].imshow(np.asarray(Z2), interpolation=typedraw)
-    im3.set_cmap("jet")
-    im4.set_cmap("jet")
-    text_time = plt.text(-10, 9, f"time: {time_sec} seconds", fontsize=10)
-    text_action = plt.text(0, 9, current_action, fontsize=10)
+        fig.subplots_adjust(right=0.85)
+        cbar_ax = fig.add_axes([0.88, 0.15, 0.04, 0.7])
+        cbar = fig.colorbar(im3, cax=cbar_ax)
+        cbar.set_label("mV", rotation=90)
 
-    fig.subplots_adjust(right=0.85)
-    cbar_ax = fig.add_axes([0.88, 0.15, 0.04, 0.7])
-    cbar = fig.colorbar(im3, cax=cbar_ax)
-    cbar.set_label("mV", rotation=90)
+        im3.set_clim(vmin=0, vmax=np.max(cbar_lim2))
+        im4.set_clim(vmin=0, vmax=np.max(cbar_lim2))
+        x_ext, y_ext = local_maximum_pos(Z3, threshold_max * 0.05, neighborhood_size)
+        x_flex, y_flex = local_maximum_pos(Z2, threshold_max * 0.05, neighborhood_size)
 
-    im3.set_clim(vmin=0, vmax=np.max(cbar_lim2))
-    im4.set_clim(vmin=0, vmax=np.max(cbar_lim2))
-    x_ext, y_ext = local_maximum_pos(Z3, threshold_max * 0.05, neighborhood_size)
-    x_flex, y_flex = local_maximum_pos(Z2, threshold_max * 0.05, neighborhood_size)
+        (ext_max,) = axs[1].plot(x_ext, y_ext, "ko", label="local max")
+        fig.legend(loc="upper right")
+        (flex_max,) = axs[2].plot(x_flex, y_flex, "ko", label="local max")
 
-    (ext_max,) = axs[1].plot(x_ext, y_ext, "ko", label="local max")
-    fig.legend(loc="upper right")
-    (flex_max,) = axs[2].plot(x_flex, y_flex, "ko", label="local max")
+        ax_slide = fig.add_axes([0.25, 0.1, 0.65, 0.03])
+        s_factor = Slider(ax_slide, "Time percentage", 0, 100, valinit=0, valstep=1)
 
-    ax_slide = plt.axes([0.25, 0.1, 0.65, 0.03])
-    s_factor = Slider(ax_slide, "Time percentage", 0, 100, valinit=0, valstep=1)
+        fig1, ax1 = plt.subplots(nrows=1, ncols=2)
+        figures.callback(plt.close, fig1)
+        ax1[0].set_title("Extensor ")
+        ax1[1].set_title("Flexor")
+        typedraw = "none"
 
-    # --- Mean activation plot ---
+        im5 = ax1[0].imshow(mean_activation(ext_pp), interpolation=typedraw)
+        im6 = ax1[1].imshow(mean_activation(flex_pp), interpolation=typedraw)
+        cbar_limits = [np.max(mean_activation(ext_pp)), np.max(mean_activation(flex_pp))]
+        im5.set_clim(vmin=0, vmax=np.max(cbar_limits))
+        im6.set_clim(vmin=0, vmax=np.max(cbar_limits))
+        im5.set_cmap("jet")
+        im6.set_cmap("jet")
+        fig1.subplots_adjust(right=0.8)
+        cbar_ax2 = fig1.add_axes([0.85, 0.15, 0.05, 0.7])
 
-    fig1, ax1 = plt.subplots(nrows=1, ncols=2)
-    ax1[0].set_title("Extensor ")
-    ax1[1].set_title("Flexor")
-    typedraw = "none"
+        cbar2 = fig1.colorbar(im6, cax=cbar_ax2)
+        cbar2.set_label("mV", rotation=90)
+        s_factor.on_changed(update)
 
-    im5 = ax1[0].imshow(mean_activation(ext_pp), interpolation=typedraw)
-    im6 = ax1[1].imshow(mean_activation(flex_pp), interpolation=typedraw)
-    cbar_limits = [np.max(mean_activation(ext_pp)), np.max(mean_activation(flex_pp))]
-    im5.set_clim(vmin=0, vmax=np.max(cbar_limits))
-    im6.set_clim(vmin=0, vmax=np.max(cbar_limits))
-    im5.set_cmap("jet")
-    im6.set_cmap("jet")
-    fig1.subplots_adjust(right=0.8)
-    cbar_ax2 = fig1.add_axes([0.85, 0.15, 0.05, 0.7])
+        coords_harris, hog_image, canny_edges, resized_img, labels, cog, coordinates_max = (
+            image_features(mean_activation(ext_pp))
+        )
 
-    cbar2 = fig1.colorbar(im6, cax=cbar_ax2)
-    cbar2.set_label("mV", rotation=90)
-    s_factor.on_changed(update)
+        fig2, axs2 = plt.subplots(nrows=2, ncols=4, figsize=(12, 5))
+        figures.callback(plt.close, fig2)
+        for axis in axs2.flat:
+            axis.set_xticks([])
+            axis.set_yticks([])
+        typedraw = "gaussian"
+        axs2[0, 0].imshow(hog_image, cmap="jet", interpolation=typedraw)
+        axs2[0, 0].set_ylabel("Extensor", fontsize=18)
+        axs2[0, 1].imshow(resized_img, cmap="jet", interpolation=typedraw)
+        axs2[0, 1].plot(
+            coords_harris[:, 1],
+            coords_harris[:, 0],
+            color="black",
+            marker="o",
+            linestyle="None",
+            markersize=6,
+            label="Harris",
+        )
+        axs2[0, 1].plot(
+            cog[1], cog[0], color="magenta", marker="o", linestyle="None", markersize=6, label="CoG"
+        )
+        axs2[0, 1].legend(loc="upper right")
+        axs2[0, 2].imshow(canny_edges, interpolation=typedraw, label="Canny edges")
+        axs2[0, 2].plot(coordinates_max[:, 1], coordinates_max[:, 0], "r*", label="Local max")
+        axs2[0, 2].legend(loc="upper right")
+        axs2[0, 3].imshow(labels, cmap="jet")
+        axs2[0, 1].set_title("Harris corners \n and CoG ")
+        axs2[0, 0].set_title(" Histogram of \nOriented Gradients")
+        axs2[0, 2].set_title("Canny edges and\n peak local max")
+        axs2[0, 3].set_title("Mean shift\n features")
 
-    # --- Image features plot ---
+        coords_harris, hog_image, canny_edges, resized_img, labels, cog, coordinates_max = (
+            image_features(mean_activation(flex_pp))
+        )
 
-    coords_harris, hog_image, canny_edges, resized_img, labels, cog, coordinates_max = (
-        image_features(mean_activation(ext_pp))
-    )
+        axs2[1, 0].imshow(hog_image, cmap="jet", interpolation=typedraw)
+        axs2[1, 0].set_ylabel("Flexor", fontsize=18)
+        axs2[1, 1].imshow(resized_img, cmap="jet", interpolation=typedraw)
+        axs2[1, 1].plot(
+            coords_harris[:, 1],
+            coords_harris[:, 0],
+            color="black",
+            marker="o",
+            linestyle="None",
+            markersize=6,
+        )
+        axs2[1, 1].plot(cog[1], cog[0], color="magenta", marker="o", linestyle="None", markersize=6)
+        axs2[1, 2].imshow(canny_edges, interpolation=typedraw)
+        axs2[1, 2].plot(coordinates_max[:, 1], coordinates_max[:, 0], "r*", label="Local max")
+        axs2[1, 3].imshow(labels, cmap="jet")
 
-    fig2, axs2 = plt.subplots(nrows=2, ncols=4, figsize=(12, 5))
-    plt.axis("off")
-    typedraw = "gaussian"
-    axs2[0, 0].imshow(hog_image, cmap="jet", interpolation=typedraw)
-    axs2[0, 0].set_ylabel("Extensor", fontsize=18)
-    axs2[0, 1].imshow(resized_img, cmap="jet", interpolation=typedraw)
-    axs2[0, 1].plot(
-        coords_harris[:, 1],
-        coords_harris[:, 0],
-        color="black",
-        marker="o",
-        linestyle="None",
-        markersize=6,
-        label="Harris",
-    )
-    axs2[0, 1].plot(
-        cog[1], cog[0], color="magenta", marker="o", linestyle="None", markersize=6, label="CoG"
-    )
-    axs2[0, 1].legend(loc="upper right")
-    axs2[0, 2].imshow(canny_edges, interpolation=typedraw, label="Canny edges")
-    axs2[0, 2].plot(coordinates_max[:, 1], coordinates_max[:, 0], "r*", label="Local max")
-    axs2[0, 2].legend(loc="upper right")
-    axs2[0, 3].imshow(labels, cmap="jet")
-    axs2[0, 1].set_title("Harris corners \n and CoG ")
-    axs2[0, 0].set_title(" Histogram of \nOriented Gradients")
-    axs2[0, 2].set_title("Canny edges and\n peak local max")
-    axs2[0, 3].set_title("Mean shift\n features")
-
-    coords_harris, hog_image, canny_edges, resized_img, labels, cog, coordinates_max = (
-        image_features(mean_activation(flex_pp))
-    )
-
-    axs2[1, 0].imshow(hog_image, cmap="jet", interpolation=typedraw)
-    axs2[1, 0].set_ylabel("Flexor", fontsize=18)
-    axs2[1, 1].imshow(resized_img, cmap="jet", interpolation=typedraw)
-    axs2[1, 1].plot(
-        coords_harris[:, 1],
-        coords_harris[:, 0],
-        color="black",
-        marker="o",
-        linestyle="None",
-        markersize=6,
-    )
-    axs2[1, 1].plot(cog[1], cog[0], color="magenta", marker="o", linestyle="None", markersize=6)
-    axs2[1, 2].imshow(canny_edges, interpolation=typedraw)
-    axs2[1, 2].plot(coordinates_max[:, 1], coordinates_max[:, 0], "r*", label="Local max")
-    axs2[1, 3].imshow(labels, cmap="jet")
-
-    plt.show()
+        plt.show(block=True)

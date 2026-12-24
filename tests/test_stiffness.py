@@ -8,11 +8,36 @@ from finger_impedance import co_contraction_index, estimate_stiffness, stiffness
 
 def test_estimate_stiffness_recovers_known_slopes():
     displacement = np.column_stack((np.linspace(-0.01, 0.01, 100), np.linspace(-0.02, 0.02, 100)))
-    force = displacement * np.array([250.0, 100.0]) + np.array([4.0, -2.0])
+    slopes = np.repeat([[250.0, 100.0], [75.0, 400.0]], 50, axis=0)
+    offsets = np.repeat([[4.0, -2.0], [-3.0, 8.0]], 50, axis=0)
+    force = displacement * slopes + offsets
 
     result = estimate_stiffness(displacement, force, epoch=50)
 
-    np.testing.assert_allclose(result, [[250.0, 100.0], [250.0, 100.0]])
+    np.testing.assert_allclose(result, [[250.0, 100.0], [75.0, 400.0]])
+
+
+def test_estimate_stiffness_centers_small_variation_at_large_origin():
+    displacement = 1e9 + np.array([0, 0, 2]) * np.spacing(1e9)
+    force = 250 * (displacement - displacement[0])
+
+    result = estimate_stiffness(displacement, force, epoch=3)
+
+    np.testing.assert_allclose(result, [[250]], rtol=1e-14)
+
+
+@pytest.mark.parametrize("shape", [(), (8, 1, 1), (2, 2, 2)])
+def test_estimate_stiffness_rejects_invalid_dimensions(shape):
+    with pytest.raises(ValueError, match="one-dimensional|samples, channels"):
+        estimate_stiffness(np.ones(shape), np.ones(shape), epoch=2)
+
+
+def test_estimate_stiffness_accepts_vector_and_column_pair():
+    displacement = np.arange(6, dtype=float)
+
+    result = estimate_stiffness(displacement, (100 * displacement + 3)[:, None], epoch=3)
+
+    np.testing.assert_allclose(result, [[100], [100]])
 
 
 def test_estimate_stiffness_rejects_isometric_data():

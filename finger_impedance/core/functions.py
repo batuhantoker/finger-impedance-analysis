@@ -57,9 +57,8 @@ def zero_lag_filter(
     axis: int = 0,
 ) -> np.ndarray:
     """Apply a zero-lag (forward-backward) bandpass Butterworth filter."""
-    b, a = butter_bandpass(lowcut, highcut, fs, order=order)
-    y = signal.filtfilt(b, a, data, axis=axis)
-    return y
+    sos = butter(order, [lowcut, highcut], fs=fs, btype="band", output="sos")
+    return signal.sosfiltfilt(sos, data, axis=axis)
 
 
 def data_preprocess(
@@ -82,28 +81,49 @@ def data_preprocess(
 
 
 def rolling_rms(x: np.ndarray, window_size: int = 150) -> np.ndarray:
-    """Compute rolling RMS of a signal using cumulative sum method."""
+    """Compute valid-window RMS of a one-dimensional signal by direct convolution."""
     x = np.asarray(x, dtype=float)
+    if x.ndim != 1:
+        raise ValueError("x must be one-dimensional")
     if window_size <= 0:
         raise ValueError("window_size must be positive")
     if window_size > len(x):
         raise ValueError("window_size cannot exceed the signal length")
-    xc = np.cumsum(np.insert(np.abs(x) ** 2, 0, 0.0))
-    return np.sqrt((xc[window_size:] - xc[:-window_size]) / window_size)
+    return np.sqrt(np.convolve(x**2, np.ones(window_size), mode="valid") / window_size)
+
+
+def _metric_inputs(real: np.ndarray, estimate: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Normalize singleton signal shapes and use floating-point metric arithmetic."""
+    real = np.asarray(real, dtype=float)
+    estimate = np.asarray(estimate, dtype=float)
+    if real.ndim == 2 and 1 in real.shape:
+        real = real.reshape(-1)
+    if estimate.ndim == 2 and 1 in estimate.shape:
+        estimate = estimate.reshape(-1)
+    if real.ndim not in (1, 2) or real.shape != estimate.shape:
+        raise ValueError("real and estimate must have matching signal or (samples, outputs) shapes")
+    if real.size == 0:
+        raise ValueError("real and estimate must not be empty")
+    if not np.all(np.isfinite(real)) or not np.all(np.isfinite(estimate)):
+        raise ValueError("real and estimate must contain only finite values")
+    return real, estimate
 
 
 def mape(real: np.ndarray, estimate: np.ndarray) -> float:
     """Compute Mean Absolute Percentage Error."""
+    real, estimate = _metric_inputs(real, estimate)
     return float(mean_absolute_percentage_error(real, estimate))
 
 
 def rmse(real: np.ndarray, estimate: np.ndarray) -> float:
     """Compute Root Mean Squared Error."""
+    real, estimate = _metric_inputs(real, estimate)
     return float(np.sqrt(mean_squared_error(real, estimate)))
 
 
 def nrmse1(real: np.ndarray, estimate: np.ndarray) -> float:
     """Compute NRMSE normalized by the observed range."""
+    real, estimate = _metric_inputs(real, estimate)
     value_range = np.ptp(real)
     if value_range == 0:
         raise ValueError("nRMSE is undefined for a constant reference signal")
@@ -112,6 +132,7 @@ def nrmse1(real: np.ndarray, estimate: np.ndarray) -> float:
 
 def nrmse2(real: np.ndarray, estimate: np.ndarray) -> float:
     """Compute NRMSE normalized by maximum absolute value."""
+    real, estimate = _metric_inputs(real, estimate)
     maximum = np.max(np.abs(real))
     if maximum == 0:
         raise ValueError("nRMSE is undefined for an all-zero reference signal")
@@ -119,14 +140,14 @@ def nrmse2(real: np.ndarray, estimate: np.ndarray) -> float:
 
 
 def rmspe(real: np.ndarray, estimate: np.ndarray) -> float:
-    """Compute Root Mean Square Prediction Error."""
-    real = np.asarray(real)
-    estimate = np.asarray(estimate)
+    """Compute RMS prediction error using the residual vector norm per sample."""
+    real, estimate = _metric_inputs(real, estimate)
     return float(np.linalg.norm(estimate - real) / np.sqrt(len(real)))
 
 
 def vaf(real: np.ndarray, estimate: np.ndarray) -> float:
     """Compute Variance Accounted For (VAF) as a percentage."""
+    real, estimate = _metric_inputs(real, estimate)
     reference_variance = np.var(real)
     if reference_variance == 0:
         raise ValueError("VAF is undefined for a constant reference signal")
@@ -135,6 +156,7 @@ def vaf(real: np.ndarray, estimate: np.ndarray) -> float:
 
 def r_square(real: np.ndarray, estimate: np.ndarray) -> float:
     """Compute coefficient of determination (R-squared)."""
+    real, estimate = _metric_inputs(real, estimate)
     return float(r2_score(real, estimate))
 
 
@@ -265,6 +287,7 @@ def estimate_stiffness(
     The result has force/displacement units and is undefined without measurable
     displacement variation. ``min_displacement_range`` can be set to the
     calibrated resolution of the displacement sensor.
+    Inputs must be one-dimensional signals or arrays of shape (samples, channels).
     """
     displacement = np.asarray(displacement, dtype=float)
     force = np.asarray(force, dtype=float)
@@ -272,6 +295,10 @@ def estimate_stiffness(
         displacement = displacement[:, np.newaxis]
     if force.ndim == 1:
         force = force[:, np.newaxis]
+    if displacement.ndim != 2 or force.ndim != 2:
+        raise ValueError("signals must be one-dimensional or have shape (samples, channels)")
+    if displacement.shape[1] == 0 or force.shape[1] == 0:
+        raise ValueError("signals must contain at least one channel")
     if displacement.shape != force.shape:
         raise ValueError("displacement and force must have identical shapes")
     if not np.all(np.isfinite(displacement)) or not np.all(np.isfinite(force)):
@@ -290,16 +317,19 @@ def estimate_stiffness(
     force_segments = force[: number_of_segments * epoch].reshape(
         number_of_segments, epoch, force.shape[1]
     )
-    centered_displacement = displacement_segments - np.mean(
-        displacement_segments, axis=1, keepdims=True
-    )
-    centered_force = force_segments - np.mean(force_segments, axis=1, keepdims=True)
-    denominator = np.sum(centered_displacement**2, axis=1)
     displacement_range = np.ptp(displacement_segments, axis=1)
     numeric_resolution = np.spacing(np.max(np.abs(displacement_segments), axis=1))
     required_range = np.maximum(min_displacement_range, numeric_resolution)
     if np.any(displacement_range <= required_range):
         raise ValueError("stiffness requires measurable displacement variation in every epoch")
+    # Shift the origin before centering to retain small variations at large offsets.
+    displacement_segments = displacement_segments - displacement_segments[:, :1, :]
+    force_segments = force_segments - force_segments[:, :1, :]
+    centered_displacement = displacement_segments - np.mean(
+        displacement_segments, axis=1, keepdims=True
+    )
+    centered_force = force_segments - np.mean(force_segments, axis=1, keepdims=True)
+    denominator = np.sum(centered_displacement**2, axis=1)
     return np.sum(centered_displacement * centered_force, axis=1) / denominator
 
 
@@ -366,14 +396,15 @@ def pct_change(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def running_mean(x: np.ndarray, N: int) -> np.ndarray:
-    """Compute running mean using cumulative sum method."""
+    """Compute a valid-window mean of a one-dimensional signal by direct convolution."""
     x = np.asarray(x, dtype=float)
+    if x.ndim != 1:
+        raise ValueError("x must be one-dimensional")
     if N <= 0:
         raise ValueError("N must be positive")
     if N > len(x):
         raise ValueError("N cannot exceed the signal length")
-    cumsum = np.cumsum(np.insert(x, 0, 0))
-    return (cumsum[N:] - cumsum[:-N]) / float(N)
+    return np.convolve(x, np.ones(N), mode="valid") / N
 
 
 def evaluate_regression_metrics(
@@ -389,6 +420,7 @@ def evaluate_regression_metrics(
     Returns:
         Single-row DataFrame with R2, MAE, MSE, RMSEP, VAF, RMSE, nRMSE1, nRMSE2.
     """
+    y_true, y_pred = _metric_inputs(y_true, y_pred)
     r2 = r2_score(y_true, y_pred)
     mae = mean_absolute_error(y_true, y_pred)
     mse = mean_squared_error(y_true, y_pred)
